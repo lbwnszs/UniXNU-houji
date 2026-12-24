@@ -1,0 +1,236 @@
+# UniXNU-houji GitHub Actions one-click packaging
+# Place at <your-fork-of-UniXNU-houji>/.github/workflows/package.yml
+#
+# Follows upstream UniXNU docs/porting/packaging.md "On GitHub":
+# run in a FORK of the device repo, set secret UNIXNU_UNIQUE_CHIP_ID (8 hex digits),
+# download the artifacts, then delete the run (`gh run delete`).
+# DO NOT publish boot.img / kernel.macho / data.dbr as a public GitHub Release.
+
+name: package
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "First install (--init-data) vs reuse an existing Data seed"
+        required: true
+        type: choice
+        default: init-data
+        options:
+          - init-data
+          - reuse-data
+      data_seed_url:
+        description: "Private HTTPS URL of your original data-22G100-100g.dbr (required for reuse-data)"
+        required: false
+        default: ""
+      data_seed_sha256:
+        description: "Expected SHA-256 of the Data seed (recommended for reuse-data)"
+        required: false
+        default: ""
+      device_ref:
+        description: "Ref of UniXNU-houji to build"
+        required: true
+        default: main
+      unixnu_ref:
+        description: "Pinned UniXNU/UniXNU commit (see docs/build-guide.md)"
+        required: true
+        default: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+      nativemetal_ref:
+        description: "Pinned UniXNU/NativeMetal commit"
+        required: true
+        default: 24d15979cf470f90b312c2c5db42f41a80638e0b
+      xcode:
+        description: "Xcode version on macos-26 (/Applications/Xcode_<ver>.app)"
+        required: true
+        default: "26.6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Pinned image: macos-latest floats between Xcode lines; upstream pins macos-26 + Xcode 26.6.
+    runs-on: macos-26
+    timeout-minutes: 480
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check inputs and secrets
+        env:
+          HAS_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID != '' }}
+          MODE: ${{ inputs.mode }}
+          DATA_URL: ${{ inputs.data_seed_url }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$HAS_CHIP_ID" = true ] || fail "Set repository secret UNIXNU_UNIQUE_CHIP_ID (8 hex digits, unique to your device) before running."
+          [ -d "$DEVELOPER_DIR" ] || fail "Xcode not found at $DEVELOPER_DIR; installed: $(printf '%s ' /Applications/Xcode_*.app)"
+          if [ "$MODE" = reuse-data ]; then
+            [ -n "$DATA_URL" ] || fail "reuse-data requires data_seed_url (your original data-22G100-100g.dbr)."
+          fi
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Check out UniXNU (workspace root)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          submodules: recursive
+          persist-credentials: false
+          path: .
+
+      - name: Check out device repository (device/)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.device_ref }}
+          submodules: recursive
+          persist-credentials: false
+          path: device
+
+      - name: Check out uefi-houji (sibling of device/)
+        uses: actions/checkout@v4
+        with:
+          repository: Kizashi3/uefi-houji
+          submodules: recursive
+          persist-credentials: false
+          path: uefi-houji
+
+      - name: Replace NativeMetal with pinned baseline
+        run: rm -rf drivers/NativeMetal
+
+      - name: Check out NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ inputs.nativemetal_ref }}
+          persist-credentials: false
+          path: drivers/NativeMetal
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 glslang blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "$(brew --prefix rustup)/bin" ]; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+          python3 -m pip install --user pyfatfs
+          rustup component add rust-src
+          rustup toolchain install nightly --component rust-src
+          # Make sure /usr/bin/aea (Apple AEA DMG decryption) is present
+          test -x /usr/bin/aea || { echo "::error::/usr/bin/aea missing on this runner"; exit 1; }
+
+      - name: Report runner toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --find mig
+          clang --version | head -n 1
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Fetch and extract Xiaomi stock firmware
+        working-directory: device
+        run: |
+          # board.toml [firmware.image] pins the 9.57 GB HyperOS fastboot tarball + SHA-256.
+          # download-houji-firmware.py uses concurrent HTTP Range; extract --delete-archive
+          # removes the tarball immediately after verification.
+          python3 scripts/download-houji-firmware.py
+          python3 scripts/extract-houji-firmware.py --delete-archive
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Prepare UniXNU workspace for houji
+        run: |
+          python3 device/scripts/prepare-unixnu-workspace.py --unixnu "$GITHUB_WORKSPACE"
+
+      - name: Restore existing Data seed (reuse-data only)
+        if: inputs.mode == 'reuse-data'
+        env:
+          DATA_SEED_SHA256: ${{ inputs.data_seed_sha256 }}
+        run: |
+          # Read URL from the event payload so it can be masked before any later step prints env.
+          data_seed_url=$(jq -r '.inputs.data_seed_url // ""' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::$data_seed_url"
+          curl -fSL --retry 3 "$data_seed_url" -o "$RUNNER_TEMP/data.dbr"
+          if [ -n "$DATA_SEED_SHA256" ]; then
+            echo "$DATA_SEED_SHA256  $RUNNER_TEMP/data.dbr" | shasum -a 256 -c -
+          fi
+
+      - name: Write local build config
+        env:
+          SEED_FILE: ${{ inputs.mode == 'reuse-data' && format('{0}/data.dbr', runner.temp) || '' }}
+        run: |
+          # unixnu.local.toml is git-ignored; never commit unique_chip_id.
+          cat > "$GITHUB_WORKSPACE/unixnu.local.toml" <<EOF
+          [build]
+          uefi = "$GITHUB_WORKSPACE/uefi-houji"
+          dtb = "$GITHUB_WORKSPACE/device/.cache/firmware/uefi/houji.dtb"
+          # kernelcache = ""
+          EOF
+          if [ -n "$SEED_FILE" ]; then
+            echo "data_ramdisk = \"$SEED_FILE\"" >> "$GITHUB_WORKSPACE/unixnu.local.toml"
+          fi
+          cat "$GITHUB_WORKSPACE/unixnu.local.toml"
+
+      - name: Build boot.img via scripts/package.sh
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-houji
+        working-directory: device
+        run: |
+          args=(--os ios-18.6.2-22G100 --uefi "$GITHUB_WORKSPACE/uefi-houji")
+          if [ "${{ inputs.mode }}" = "init-data" ]; then
+            args+=(--init-data)
+          fi
+          bash scripts/package.sh "${args[@]}"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Upload boot image and manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-ios18-22G100-boot
+          path: |
+            out/houji/ios-18.6.2-22G100/houji_ios18/boot/boot.img
+            out/houji/ios-18.6.2-22G100/houji_ios18/package.manifest.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload Data seed backup (init-data only)
+        if: inputs.mode == 'init-data'
+        uses: actions/upload-artifact@v4
+        with:
+          name: houji-data-22G100-seed
+          path: out/**/runtime/*.dbr
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: |
+          rm -rf out/ipsw device/.cache/firmware
+          rm -f "$RUNNER_TEMP/data.dbr"
