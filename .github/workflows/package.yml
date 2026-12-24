@@ -40,9 +40,9 @@ on:
         required: true
         default: 24d15979cf470f90b312c2c5db42f41a80638e0b
       xcode:
-        description: "Xcode version on macos-26 (/Applications/Xcode_<ver>.app)"
-        required: true
-        default: "26.6"
+        description: "Optional Xcode version on the Intel runner (empty = auto-detect highest /Applications/Xcode_*.app)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -55,7 +55,6 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
-  DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
 
 defaults:
   run:
@@ -63,8 +62,10 @@ defaults:
 
 jobs:
   build:
-    # Pinned image: macos-latest floats between Xcode lines; upstream pins macos-26 + Xcode 26.6.
-    runs-on: macos-26
+    # Intel x86_64 runner: avoids the arm64 macOS runner capacity queue.
+    # houji ships scripts/ci-install-llvm-x64.py (sonoma x86_64 LLVM 23 bottles)
+    # and documents Xcode 16.2/16.4+ KPI anchors, so x64 is a supported path.
+    runs-on: macos-15-intel
     timeout-minutes: 480
     env:
       GITHUB_TOKEN: ${{ github.token }}
@@ -75,10 +76,18 @@ jobs:
           HAS_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID != '' }}
           MODE: ${{ inputs.mode }}
           DATA_URL: ${{ inputs.data_seed_url }}
+          XCODE_INPUT: ${{ inputs.xcode }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [ "$HAS_CHIP_ID" = true ] || fail "Set repository secret UNIXNU_UNIQUE_CHIP_ID (8 hex digits, unique to your device) before running."
-          [ -d "$DEVELOPER_DIR" ] || fail "Xcode not found at $DEVELOPER_DIR; installed: $(printf '%s ' /Applications/Xcode_*.app)"
+          if [ -n "$XCODE_INPUT" ]; then
+            DEVELOPER_DIR="/Applications/Xcode_${XCODE_INPUT}.app/Contents/Developer"
+          else
+            xcode_app=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            [ -n "$xcode_app" ] && DEVELOPER_DIR="$xcode_app/Contents/Developer"
+          fi
+          [ -d "$DEVELOPER_DIR" ] || fail "Xcode not found; installed: $(printf '%s ' /Applications/Xcode_*.app)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           if [ "$MODE" = reuse-data ]; then
             [ -n "$DATA_URL" ] || fail "reuse-data requires data_seed_url (your original data-22G100-100g.dbr)."
           fi
